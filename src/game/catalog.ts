@@ -33,7 +33,40 @@ export interface TableThemeSpec {
   trimColor: string;
 }
 
-export const MATCH_TARGET_SCORES = [100, 200, 500] as const;
+export const MATCH_TARGET_SCORES = [50, 100, 200, 500] as const;
+
+export const COIN_STAKE_PRESETS = [0, 50, 100, 250, 500, 1000, 2500] as const;
+
+export const GAME_RULE_VARIANTS = [
+  {
+    id: 'classic',
+    label: 'Clásico Dominicano',
+    shortLabel: 'Clásico',
+    badge: '+30 Pase · 25s',
+    description: 'Salida 6-6, jugada a la derecha, +30 pts Pase Corrido y +25 Capicúa.',
+  },
+  {
+    id: 'turbo',
+    label: 'Turbo Relámpago',
+    shortLabel: 'Turbo 12s',
+    badge: 'Turno 12s',
+    description: 'Turnos rápidos de 12 segundos para mesas dinámicas sin pausas.',
+  },
+  {
+    id: 'capicua_x2',
+    label: 'Capicúa x2 Oro',
+    shortLabel: 'Capicúa x2',
+    badge: '+50 Capicúa',
+    description: 'Cerrar con ficha capicúa otorga +50 pts dobles en cada ronda.',
+  },
+  {
+    id: 'pase_doble',
+    label: 'Pase Corrido Pro',
+    shortLabel: 'Pase +50',
+    badge: '+50 Pase',
+    description: 'Hacer pasar a toda la mesa recompensa con +50 pts al instante.',
+  },
+] as const;
 
 export const DOMINO_SKINS: DominoSkinSpec[] = [
   {

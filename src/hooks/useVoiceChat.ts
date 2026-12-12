@@ -22,6 +22,7 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
 
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const analyserIntervalRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -29,6 +30,7 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
   inVoiceRef.current = inVoice;
 
   const closePeer = useCallback((peerUid: string) => {
+    pendingCandidatesRef.current.delete(peerUid);
     const pc = peersRef.current.get(peerUid);
     if (pc) {
       pc.close();
@@ -41,6 +43,15 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
       audioElsRef.current.delete(peerUid);
     }
     setConnectedPeers(Array.from(peersRef.current.keys()));
+  }, []);
+
+  const flushPendingCandidates = useCallback(async (peerUid: string, pc: RTCPeerConnection) => {
+    const queued = pendingCandidatesRef.current.get(peerUid);
+    if (!queued || queued.length === 0) return;
+    pendingCandidatesRef.current.delete(peerUid);
+    for (const candidate of queued) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    }
   }, []);
 
   const createPeerConnection = useCallback(
@@ -116,6 +127,7 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
     for (const uid of Array.from(peersRef.current.keys())) {
       closePeer(uid);
     }
+    pendingCandidatesRef.current.clear();
     if (inVoiceRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'voice_leave' }));
     }
@@ -139,12 +151,15 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
         },
       });
       localStreamRef.current = stream;
+      inVoiceRef.current = true;
       setInVoice(true);
       setMicMuted(false);
 
       // Voice activity detection for speaking indicator
       try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const ctx = new AudioCtx();
         audioCtxRef.current = ctx;
         const src = ctx.createMediaStreamSource(stream);
@@ -205,6 +220,7 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
       } else if (msg.type === 'rtc_offer' && inVoiceRef.current && msg.fromUid) {
         const pc = createPeerConnection(msg.fromUid);
         await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+        await flushPendingCandidates(msg.fromUid, pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         wsRef.current?.send(
@@ -218,15 +234,20 @@ export function useVoiceChat({ wsRef, myUid }: UseVoiceChatOptions) {
         const pc = peersRef.current.get(msg.fromUid);
         if (pc) {
           await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+          await flushPendingCandidates(msg.fromUid, pc);
         }
       } else if (msg.type === 'rtc_ice_candidate' && msg.fromUid && msg.payload) {
         const pc = peersRef.current.get(msg.fromUid);
-        if (pc) {
+        if (pc && pc.remoteDescription) {
           await pc.addIceCandidate(new RTCIceCandidate(msg.payload)).catch(() => {});
+        } else if (inVoiceRef.current) {
+          const queue = pendingCandidatesRef.current.get(msg.fromUid) || [];
+          queue.push(msg.payload);
+          pendingCandidatesRef.current.set(msg.fromUid, queue);
         }
       }
     },
-    [createPeerConnection, closePeer, myUid, wsRef],
+    [createPeerConnection, closePeer, flushPendingCandidates, myUid, wsRef],
   );
 
   useEffect(() => {

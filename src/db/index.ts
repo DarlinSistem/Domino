@@ -6,16 +6,42 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
+function getValidDatabaseUrl(): string | null {
+  const raw = process.env.DATABASE_URL?.trim();
+  if (!raw) return null;
+  if (!raw.startsWith('postgres://') && !raw.startsWith('postgresql://')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.hostname) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      max: 10,
-      connectionTimeoutMillis: 15000,
-    });
+    const databaseUrl = getValidDatabaseUrl();
+    if (databaseUrl) {
+      const isLocal = databaseUrl.includes('localhost') || databaseUrl.includes('127.0.0.1');
+      global._postgresPool = new Pool({
+        connectionString: databaseUrl,
+        ssl: isLocal || process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false },
+        max: 10,
+        connectionTimeoutMillis: 15000,
+      });
+    } else {
+      global._postgresPool = new Pool({
+        host: process.env.SQL_HOST,
+        user: process.env.SQL_USER,
+        password: process.env.SQL_PASSWORD,
+        database: process.env.SQL_DB_NAME,
+        max: 10,
+        connectionTimeoutMillis: 15000,
+      });
+    }
 
     global._postgresPool.on('error', (err) => {
       console.error('Unexpected error on idle SQL pool client:', err);
@@ -24,5 +50,5 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
+export const pool = createPool();
 export const db = drizzle(pool, { schema });

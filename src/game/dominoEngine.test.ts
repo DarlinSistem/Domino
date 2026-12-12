@@ -339,3 +339,106 @@ test('2v2 teamMode awards opposing team pips to both partners and resolves team 
   assert.equal(res.state.phase, 'match_end');
 });
 
+test('Dominican pase corrido awards +30 pts when all other players pass consecutively', () => {
+  let state = createMatchState({
+    roomCode: 'DOM30',
+    mode: 'casual',
+    playerCount: 4,
+    teamMode: true,
+    targetScore: 100,
+    players: basePlayers4,
+  });
+
+  state = {
+    ...state,
+    currentTurnSeat: 0,
+    board: [
+      { tile: { id: '6-6', a: 6, b: 6 }, leftPip: 6, rightPip: 6, isDouble: true, placedBySeat: 0, chainIndex: 0 },
+    ],
+    leftEnd: 6,
+    rightEnd: 6,
+    players: [
+      { ...state.players[0], hand: [{ id: '6-1', a: 6, b: 1 }, { id: '1-2', a: 1, b: 2 }] },
+      { ...state.players[1], hand: [{ id: '0-2', a: 0, b: 2 }] },
+      { ...state.players[2], hand: [{ id: '3-4', a: 3, b: 4 }] },
+      { ...state.players[3], hand: [{ id: '4-5', a: 4, b: 5 }] },
+    ],
+    boneyard: [],
+  };
+
+  // Seat 0 plays 6-1 -> ends become 6 and 1; seats 1, 2, 3 all lack 6 and 1!
+  let res = playTileMove(state, 0, '6-1', 'right');
+  assert.equal(res.error, undefined);
+  assert.equal(res.state.currentTurnSeat, 1);
+
+  res = passTurnMove(res.state, 1);
+  assert.equal(res.passBonusAwarded, undefined);
+  res = passTurnMove(res.state, 2);
+  assert.equal(res.passBonusAwarded, undefined);
+  res = passTurnMove(res.state, 3);
+  assert.equal(res.error, undefined);
+  assert.equal(res.passBonusAwarded?.seat, 0);
+  assert.equal(res.passBonusAwarded?.points, 30);
+  assert.deepEqual(res.state.teamScores, [30, 0]);
+  assert.equal(res.state.players[0].score, 30);
+  assert.equal(res.state.players[2].score, 30);
+  assert.equal(res.state.currentTurnSeat, 0);
+  assert.equal(res.state.phase, 'playing');
+});
+
+test('capicua_x2 awards +50 capicua bonus and pase_doble awards +50 pase corrido bonus', () => {
+  let capState = createMatchState({
+    roomCode: 'CAP2',
+    mode: 'casual',
+    ruleVariant: 'capicua_x2',
+    playerCount: 2,
+    targetScore: 100,
+    players: basePlayers2,
+  });
+  capState = {
+    ...capState,
+    currentTurnSeat: 0,
+    board: [
+      { tile: { id: '3-5', a: 3, b: 5 }, leftPip: 3, rightPip: 5, isDouble: false, placedBySeat: 1, chainIndex: 0 },
+    ],
+    leftEnd: 3,
+    rightEnd: 5,
+    players: [
+      { ...capState.players[0], score: 0, hand: [{ id: '3-5', a: 3, b: 5 }] },
+      { ...capState.players[1], score: 0, hand: [{ id: '4-4', a: 4, b: 4 }] },
+    ],
+    boneyard: [],
+  };
+  const capRes = playTileMove(capState, 0, '3-5', 'right');
+  assert.equal(capRes.error, undefined);
+  assert.equal(capRes.state.players[0].score, 58); // 8 pips + 50 capicua_x2
+
+  let paseState = createMatchState({
+    roomCode: 'PAS2',
+    mode: 'casual',
+    ruleVariant: 'pase_doble',
+    playerCount: 3,
+    targetScore: 100,
+    players: basePlayers4.slice(0, 3),
+  });
+  paseState = {
+    ...paseState,
+    currentTurnSeat: 0,
+    board: [
+      { tile: { id: '6-6', a: 6, b: 6 }, leftPip: 6, rightPip: 6, isDouble: true, placedBySeat: 0, chainIndex: 0 },
+    ],
+    leftEnd: 6,
+    rightEnd: 6,
+    players: [
+      { ...paseState.players[0], hand: [{ id: '6-1', a: 6, b: 1 }, { id: '1-2', a: 1, b: 2 }] },
+      { ...paseState.players[1], hand: [{ id: '0-2', a: 0, b: 2 }] },
+      { ...paseState.players[2], hand: [{ id: '3-4', a: 3, b: 4 }] },
+    ],
+    boneyard: [],
+  };
+  let pRes = playTileMove(paseState, 0, '6-1', 'right');
+  pRes = passTurnMove(pRes.state, 1);
+  pRes = passTurnMove(pRes.state, 2);
+  assert.equal(pRes.passBonusAwarded?.points, 50);
+  assert.equal(pRes.state.players[0].score, 50);
+});

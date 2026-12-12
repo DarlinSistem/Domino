@@ -1,4 +1,14 @@
-import { useMemo } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { Minus, Plus, RotateCcw } from 'lucide-react';
 import {
   BoardEndPreview,
   BoardSide,
@@ -9,6 +19,21 @@ import {
   getValidSides,
 } from '../game/dominoEngine';
 import { getSkinSpec, getTableThemeSpec } from '../game/catalog';
+import { RealisticDominoFace } from './DominoTileButton';
+
+export interface PlayOriginHint {
+  tileId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isDragDrop?: boolean;
+  timestamp: number;
+}
+
+export interface DominoTable2DHandle {
+  resolveDropSide: (clientX: number, clientY: number) => BoardSide | null;
+}
 
 interface DominoTable2DProps {
   gameState: 'title' | 'playing' | 'paused' | 'gameover';
@@ -17,11 +42,34 @@ interface DominoTable2DProps {
   activeTableTheme: string;
   previewTile: DominoTile | null;
   isPreviewSelected: boolean;
+  dragHoverSide?: BoardSide | null;
+  isDraggingTile?: boolean;
   isMyTurn: boolean;
   mySeatIndex: number;
   canDrawFromBoneyard: boolean;
+  playOriginHint?: PlayOriginHint | null;
   onSelectEnd: (side: BoardSide) => void;
+  onDeselectTile?: () => void;
   onDrawBoneyard: () => void;
+  onTileSettled?: (tileId: string, isDouble: boolean) => void;
+}
+
+interface FlyingTileState {
+  key: string;
+  firstHalfPip: number;
+  secondHalfPip: number;
+  skinId: string;
+  isDouble: boolean;
+  startX: number;
+  startY: number;
+  startW: number;
+  startH: number;
+  startRotDeg: number;
+  endX: number;
+  endY: number;
+  endW: number;
+  endH: number;
+  endRotDeg: number;
 }
 
 function getSvgPipCoords(value: number): Array<[number, number]> {
@@ -40,7 +88,7 @@ function getSvgPipCoords(value: number): Array<[number, number]> {
     case 5:
       return [[lo, lo], [hi, lo], [c, c], [lo, hi], [hi, hi]];
     case 6:
-      return [[lo, 0.22], [hi, 0.22], [lo, 0.5], [hi, 0.5], [lo, 0.78], [hi, 0.78]];
+      return [[lo, 0.21], [hi, 0.21], [lo, 0.5], [hi, 0.5], [lo, 0.79], [hi, 0.79]];
     default:
       return [];
   }
@@ -55,9 +103,14 @@ interface SvgDominoProps {
   firstHalfPip: number;
   secondHalfPip: number;
   skinId: string;
+  isDouble?: boolean;
   isLatest?: boolean;
+  isHidden?: boolean;
   isGhost?: boolean;
+  isDragHover?: boolean;
   isClickable?: boolean;
+  ghostSideLabel?: string;
+  resultingEndPip?: number;
   onClick?: () => void;
   testId?: string;
 }
@@ -71,9 +124,14 @@ function SvgDomino({
   firstHalfPip,
   secondHalfPip,
   skinId,
+  isDouble = firstHalfPip === secondHalfPip,
   isLatest = false,
+  isHidden = false,
   isGhost = false,
+  isDragHover = false,
   isClickable = false,
+  ghostSideLabel,
+  resultingEndPip,
   onClick,
   testId,
 }: SvgDominoProps) {
@@ -85,46 +143,110 @@ function SvgDomino({
 
   const firstCoords = getSvgPipCoords(firstHalfPip);
   const secondCoords = getSvgPipCoords(secondHalfPip);
-  const isLuxuryPattern =
+  const isDarkSurface =
     skin.pattern === 'obsidian' ||
+    skin.pattern === 'jade' ||
+    skin.pattern === 'carey' ||
     skin.pattern === 'ruby' ||
     skin.pattern === 'sapphire' ||
     skin.pattern === 'carbon';
+  const isLuxuryPattern = isDarkSurface;
+
+  const lipColor = isDarkSurface ? '#06070a' : '#b2a68d';
 
   return (
     <g
       transform={`translate(${leftX}, ${topY})`}
-      onClick={isClickable ? onClick : undefined}
+      onClick={
+        isClickable
+          ? (e) => {
+              e.stopPropagation();
+              onClick?.();
+            }
+          : undefined
+      }
       data-testid={testId}
       style={{
         cursor: isClickable ? 'pointer' : 'default',
-        opacity: isGhost ? 0.92 : 1,
+        opacity: isHidden ? 0 : isGhost ? (isDragHover ? 1 : 0.94) : 1,
+        transition: 'opacity 120ms ease-out',
       }}
     >
-      {/* Subtle overhead contact shadow */}
-      {!isGhost && (
+      {/* Generous invisible hit area for mobile touch targets on ghost endpoints */}
+      {isGhost && isClickable && (
         <rect
-          x={0.035}
-          y={0.055}
-          width={width}
-          height={height}
-          rx={0.08}
-          fill="rgba(0,0,0,0.42)"
+          x={-0.32}
+          y={-0.32}
+          width={width + 0.64}
+          height={height + 0.64}
+          rx={0.22}
+          fill="transparent"
         />
       )}
 
-      {/* Exact outer footprint (0-gap butt joint along flat edges) */}
+      {/* Soft table felt drop shadow */}
+      {!isGhost && (
+        <rect
+          x={0.03}
+          y={0.075}
+          width={width}
+          height={height}
+          rx={0.095}
+          fill="rgba(0,0,0,0.46)"
+        />
+      )}
+
+      {/* Molded 3D lower slab thickness edge */}
+      {!isGhost && (
+        <rect
+          x={0}
+          y={0.042}
+          width={width}
+          height={height}
+          rx={0.09}
+          fill={lipColor}
+          stroke="rgba(0,0,0,0.55)"
+          strokeWidth={0.015}
+        />
+      )}
+
+      {/* Main molded acrylic / stone domino body */}
       <rect
         x={0}
         y={0}
         width={width}
         height={height}
-        rx={0.07}
-        fill={isGhost ? '#162c24' : `url(#${gradId})`}
-        stroke={isGhost ? '#f4d06f' : isLatest ? '#f4d06f' : 'rgba(0,0,0,0.58)'}
-        strokeWidth={isGhost ? 0.045 : isLatest ? 0.042 : 0.024}
-        strokeDasharray={isGhost ? '0.12 0.06' : undefined}
+        rx={0.09}
+        fill={isGhost ? (isDragHover ? 'rgba(244,208,111,0.22)' : 'rgba(18,42,33,0.86)') : `url(#${gradId})`}
+        stroke={
+          isGhost
+            ? isDragHover
+              ? '#fff2b2'
+              : '#f4d06f'
+            : isLatest
+              ? '#f4d06f'
+              : isDouble
+                ? skin.accentColor
+                : isDarkSurface
+                  ? 'rgba(255,255,255,0.2)'
+                  : 'rgba(60,48,32,0.5)'
+        }
+        strokeWidth={isGhost ? (isDragHover ? 0.065 : 0.045) : isLatest ? 0.045 : isDouble ? 0.032 : 0.022}
+        strokeDasharray={isGhost && !isDragHover ? '0.12 0.06' : undefined}
       />
+
+      {/* Specular top-left studio lighting gloss */}
+      {!isGhost && (
+        <rect
+          x={0.015}
+          y={0.015}
+          width={width - 0.03}
+          height={height - 0.03}
+          rx={0.075}
+          fill="url(#tile-studio-sheen)"
+          pointerEvents="none"
+        />
+      )}
 
       {/* Carbon weave texture overlay */}
       {!isGhost && skin.pattern === 'carbon' && (
@@ -133,72 +255,109 @@ function SvgDomino({
           y={0.02}
           width={width - 0.04}
           height={height - 0.04}
-          rx={0.06}
+          rx={0.07}
           fill="url(#carbon-weave)"
-          opacity={0.45}
+          opacity={0.48}
         />
       )}
 
       {/* Inner beveled highlight rim */}
       {!isGhost && (
         <rect
-          x={0.038}
-          y={0.038}
-          width={width - 0.076}
-          height={height - 0.076}
-          rx={0.05}
+          x={0.042}
+          y={0.042}
+          width={width - 0.084}
+          height={height - 0.084}
+          rx={0.06}
           fill="none"
-          stroke={isLatest ? 'rgba(244,208,111,0.85)' : skin.accentColor}
-          strokeOpacity={isLatest ? 0.95 : isLuxuryPattern ? 0.55 : 0.3}
-          strokeWidth={isLuxuryPattern ? 0.022 : 0.018}
+          stroke={isLatest ? 'rgba(244,208,111,0.9)' : isDouble ? skin.accentColor : isDarkSurface ? skin.accentColor : 'rgba(255,255,255,0.72)'}
+          strokeOpacity={isLatest ? 0.95 : isDouble ? 0.72 : isLuxuryPattern ? 0.45 : 0.6}
+          strokeWidth={isDouble ? 0.024 : 0.018}
         />
       )}
 
-      {/* Luxury corner accent studs on high-tier skins */}
-      {!isGhost && isLuxuryPattern && (
+      {/* Differentiated Double Framing: inlaid corner accents & collar */}
+      {!isGhost && isDouble && (
         <>
-          <circle cx={0.11} cy={0.11} r={0.02} fill={skin.accentColor} fillOpacity={0.7} />
-          <circle cx={width - 0.11} cy={0.11} r={0.02} fill={skin.accentColor} fillOpacity={0.7} />
-          <circle cx={0.11} cy={height - 0.11} r={0.02} fill={skin.accentColor} fillOpacity={0.7} />
-          <circle cx={width - 0.11} cy={height - 0.11} r={0.02} fill={skin.accentColor} fillOpacity={0.7} />
+          <circle cx={0.115} cy={0.115} r={0.024} fill={skin.accentColor} fillOpacity={0.85} />
+          <circle cx={width - 0.115} cy={0.115} r={0.024} fill={skin.accentColor} fillOpacity={0.85} />
+          <circle cx={0.115} cy={height - 0.115} r={0.024} fill={skin.accentColor} fillOpacity={0.85} />
+          <circle cx={width - 0.115} cy={height - 0.115} r={0.024} fill={skin.accentColor} fillOpacity={0.85} />
         </>
       )}
 
-      {/* Center divider line & brass spinner pin */}
+      {/* Engraved center divider groove + metallic spinner pin */}
       {isHoriz ? (
-        <line
-          x1={1}
-          y1={0.1}
-          x2={1}
-          y2={height - 0.1}
-          stroke={isGhost ? '#f4d06f' : skin.accentColor}
-          strokeWidth={0.03}
-          strokeLinecap="round"
-        />
+        <>
+          <line
+            x1={0.985}
+            y1={0.09}
+            x2={0.985}
+            y2={height - 0.09}
+            stroke={isGhost ? '#f4d06f' : 'rgba(0,0,0,0.4)'}
+            strokeWidth={0.022}
+            strokeLinecap="round"
+          />
+          <line
+            x1={1.012}
+            y1={0.09}
+            x2={1.012}
+            y2={height - 0.09}
+            stroke={isGhost ? '#f4d06f' : skin.accentColor}
+            strokeWidth={0.026}
+            strokeLinecap="round"
+          />
+        </>
       ) : (
-        <line
-          x1={0.1}
-          y1={1}
-          x2={width - 0.1}
-          y2={1}
-          stroke={isGhost ? '#f4d06f' : skin.accentColor}
-          strokeWidth={0.03}
-          strokeLinecap="round"
-        />
+        <>
+          <line
+            x1={0.09}
+            y1={0.985}
+            x2={width - 0.09}
+            y2={0.985}
+            stroke={isGhost ? '#f4d06f' : 'rgba(0,0,0,0.4)'}
+            strokeWidth={0.022}
+            strokeLinecap="round"
+          />
+          <line
+            x1={0.09}
+            y1={1.012}
+            x2={width - 0.09}
+            y2={1.012}
+            stroke={isGhost ? '#f4d06f' : skin.accentColor}
+            strokeWidth={0.026}
+            strokeLinecap="round"
+          />
+        </>
       )}
 
       <circle
         cx={width / 2}
         cy={height / 2}
-        r={0.05}
-        fill={isGhost ? '#f4d06f' : skin.accentColor}
+        r={isDouble ? 0.068 : 0.056}
+        fill={isGhost ? '#f4d06f' : 'url(#spinner-pin-grad)'}
+        stroke={isGhost ? 'none' : 'rgba(0,0,0,0.4)'}
+        strokeWidth={0.015}
       />
 
-      {/* First half pips (left if horizontal, top if vertical) */}
+      {/* First half recessed 3D pips */}
       {firstCoords.map(([px, py], idx) => (
         <g key={`f-${idx}`}>
-          {!isGhost && isLuxuryPattern && (
-            <circle cx={px} cy={py} r={0.102} fill="rgba(0,0,0,0.32)" />
+          {!isGhost && (
+            <>
+              <circle
+                cx={px}
+                cy={py - 0.012}
+                r={0.098}
+                fill={isDarkSurface ? 'rgba(0,0,0,0.65)' : 'rgba(0,0,0,0.28)'}
+              />
+              <circle
+                cx={px}
+                cy={py + 0.012}
+                r={0.094}
+                fill={isDarkSurface ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.75)'}
+              />
+            </>
           )}
           <circle
             cx={px}
@@ -206,37 +365,74 @@ function SvgDomino({
             r={0.088}
             fill={isGhost ? '#f4d06f' : skin.pipColor}
           />
-        </g>
-      ))}
-
-      {/* Second half pips (right if horizontal, bottom if vertical) */}
-      {secondCoords.map(([px, py], idx) => (
-        <g key={`s-${idx}`}>
-          {!isGhost && isLuxuryPattern && (
-            <circle cx={isHoriz ? 1 + px : px} cy={isHoriz ? py : 1 + py} r={0.102} fill="rgba(0,0,0,0.32)" />
+          {!isGhost && (
+            <circle cx={px - 0.024} cy={py - 0.024} r={0.02} fill="rgba(255,255,255,0.32)" />
           )}
-          <circle
-            cx={isHoriz ? 1 + px : px}
-            cy={isHoriz ? py : 1 + py}
-            r={0.088}
-            fill={isGhost ? '#f4d06f' : skin.pipColor}
-          />
         </g>
       ))}
 
-      {/* Ghost pulse label when clickable target */}
+      {/* Second half recessed 3D pips */}
+      {secondCoords.map(([px, py], idx) => {
+        const cx = isHoriz ? 1 + px : px;
+        const cy = isHoriz ? py : 1 + py;
+        return (
+          <g key={`s-${idx}`}>
+            {!isGhost && (
+              <>
+                <circle
+                  cx={cx}
+                  cy={cy - 0.012}
+                  r={0.098}
+                  fill={isDarkSurface ? 'rgba(0,0,0,0.65)' : 'rgba(0,0,0,0.28)'}
+                />
+                <circle
+                  cx={cx}
+                  cy={cy + 0.012}
+                  r={0.094}
+                  fill={isDarkSurface ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.75)'}
+                />
+              </>
+            )}
+            <circle
+              cx={cx}
+              cy={cy}
+              r={0.088}
+              fill={isGhost ? '#f4d06f' : skin.pipColor}
+            />
+            {!isGhost && (
+              <circle cx={cx - 0.024} cy={cy - 0.024} r={0.02} fill="rgba(255,255,255,0.32)" />
+            )}
+          </g>
+        );
+      })}
+
+      {/* Ghost callout showing side & new resulting open pip */}
       {isGhost && isClickable && (
-        <text
-          x={width / 2}
-          y={height + 0.28}
-          textAnchor="middle"
-          fill="#f4d06f"
-          fontSize="0.22"
-          fontWeight="700"
-          fontFamily="Plus Jakarta Sans, sans-serif"
-        >
-          JUGAR AQUÍ
-        </text>
+        <g transform={`translate(${width / 2}, ${height + 0.25})`}>
+          <rect
+            x={-0.68}
+            y={-0.17}
+            width={1.36}
+            height={0.32}
+            rx={0.14}
+            fill={isDragHover ? '#f4d06f' : '#0b1814'}
+            stroke="#f4d06f"
+            strokeWidth={0.028}
+          />
+          <text
+            x={0}
+            y={0.055}
+            textAnchor="middle"
+            fill={isDragHover ? '#111513' : '#f4d06f'}
+            fontSize="0.185"
+            fontWeight="800"
+            fontFamily="Plus Jakarta Sans, sans-serif"
+          >
+            {isDragHover
+              ? `SOLTAR → ${resultingEndPip ?? ''}`
+              : `${ghostSideLabel || 'JUGAR'}${resultingEndPip !== undefined ? ` → ${resultingEndPip}` : ''}`}
+          </text>
+        </g>
       )}
     </g>
   );
@@ -249,6 +445,16 @@ function SvgSkinDefs({ usedSkinIds }: { usedSkinIds: string[] }) {
         <rect width="0.08" height="0.08" fill="rgba(255,255,255,0.08)" />
         <rect x="0.08" y="0.08" width="0.08" height="0.08" fill="rgba(255,255,255,0.08)" />
       </pattern>
+      <linearGradient id="tile-studio-sheen" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stopColor="rgba(255,255,255,0.22)" />
+        <stop offset="45%" stopColor="rgba(255,255,255,0.02)" />
+        <stop offset="100%" stopColor="rgba(0,0,0,0.12)" />
+      </linearGradient>
+      <radialGradient id="spinner-pin-grad" cx="35%" cy="35%" r="65%">
+        <stop offset="0%" stopColor="#fff4c4" />
+        <stop offset="55%" stopColor="#d4af37" />
+        <stop offset="100%" stopColor="#6b4e16" />
+      </radialGradient>
       {usedSkinIds.map((id) => {
         const s = getSkinSpec(id);
         return (
@@ -262,16 +468,16 @@ function SvgSkinDefs({ usedSkinIds }: { usedSkinIds: string[] }) {
   );
 }
 
-function getEndBadgeOffset(dir: ChainDir, edgeX: number, edgeY: number): { x: number; y: number } {
+function getEndBadgeOffset(dir: ChainDir, edgeX: number, edgeY: number, distance = 0.42): { x: number; y: number } {
   switch (dir) {
     case 'R':
-      return { x: edgeX + 0.36, y: edgeY };
+      return { x: edgeX + distance, y: edgeY };
     case 'L':
-      return { x: edgeX - 0.36, y: edgeY };
+      return { x: edgeX - distance, y: edgeY };
     case 'D':
-      return { x: edgeX, y: edgeY + 0.36 };
+      return { x: edgeX, y: edgeY + distance };
     case 'U':
-      return { x: edgeX, y: edgeY - 0.36 };
+      return { x: edgeX, y: edgeY - distance };
   }
 }
 
@@ -285,20 +491,62 @@ const TITLE_SHOWCASE_BOARD = [
   { tile: { id: '2-2', a: 2, b: 2 }, leftPip: 2, rightPip: 2, isDouble: true, placedBySeat: 3, chainIndex: 3 },
 ];
 
-export default function DominoTable2D({
-  gameState,
-  match,
-  activeSkin,
-  activeTableTheme,
-  previewTile,
-  isPreviewSelected,
-  isMyTurn,
-  mySeatIndex,
-  canDrawFromBoneyard,
-  onSelectEnd,
-  onDrawBoneyard,
-}: DominoTable2DProps) {
+type ViewBoxTuple = [number, number, number, number];
+
+const DominoTable2D = forwardRef<DominoTable2DHandle, DominoTable2DProps>(function DominoTable2D(
+  {
+    gameState,
+    match,
+    activeSkin,
+    activeTableTheme,
+    previewTile,
+    isPreviewSelected,
+    dragHoverSide = null,
+    isDraggingTile = false,
+    isMyTurn,
+    mySeatIndex,
+    canDrawFromBoneyard,
+    playOriginHint = null,
+    onSelectEnd,
+    onDeselectTile,
+    onDrawBoneyard,
+    onTileSettled,
+  },
+  ref,
+) {
   const theme = getTableThemeSpec(activeTableTheme);
+  const boardSvgRef = useRef<SVGSVGElement | null>(null);
+  const onTileSettledRef = useRef(onTileSettled);
+  onTileSettledRef.current = onTileSettled;
+
+  // Camera pan/zoom state (resets cleanly on new round/match)
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null);
+
+  // Flying tile animation state
+  const [flyingTile, setFlyingTile] = useState<FlyingTileState | null>(null);
+  const [hiddenBoardKey, setHiddenBoardKey] = useState<string | null>(null);
+  const flyingElRef = useRef<HTMLDivElement | null>(null);
+  const prevBoardSnapshotRef = useRef<{ roomCode: string; round: number; keys: string[] }>({
+    roomCode: '',
+    round: 0,
+    keys: [],
+  });
+
+  // Track open end changes to highlight newly available numbers
+  const prevEndsRef = useRef<{ roomCode: string; round: number; boardLen: number; left: number | null; right: number | null }>({
+    roomCode: '',
+    round: 0,
+    boardLen: 0,
+    left: null,
+    right: null,
+  });
+  const [changedEnds, setChangedEnds] = useState<{ left: boolean; right: boolean; seq: number }>({
+    left: false,
+    right: false,
+    seq: 0,
+  });
 
   const layoutResult = useMemo(() => {
     if (!match || match.board.length === 0) {
@@ -321,7 +569,11 @@ export default function DominoTable2D({
 
   const previewTargets = useMemo(() => {
     if (!match || !isMyTurn || !previewTile) {
-      return { left: null as BoardEndPreview | null, right: null as BoardEndPreview | null, isFirstTile: false };
+      return {
+        left: null as (BoardEndPreview & { resultingPip: number }) | null,
+        right: null as (BoardEndPreview & { resultingPip: number }) | null,
+        isFirstTile: false,
+      };
     }
     if (match.board.length === 0) {
       return {
@@ -333,6 +585,7 @@ export default function DominoTable2D({
           orientation: previewTile.a === previewTile.b ? ('vertical' as const) : ('horizontal' as const),
           firstHalfPip: previewTile.a,
           secondHalfPip: previewTile.b,
+          resultingPip: previewTile.b,
         },
         right: null,
         isFirstTile: true,
@@ -342,17 +595,79 @@ export default function DominoTable2D({
     const validSides = getValidSides(previewTile, match.leftEnd, match.rightEnd, match.board.length);
     const leftPrev =
       validSides.includes('left') && layoutResult.leftEnd
-        ? layoutResult.leftEnd.previewForTile(previewTile)
+        ? {
+            ...layoutResult.leftEnd.previewForTile(previewTile),
+            resultingPip: previewTile.a === match.leftEnd ? previewTile.b : previewTile.a,
+          }
         : null;
     const rightPrev =
       validSides.includes('right') && layoutResult.rightEnd && match.leftEnd !== match.rightEnd
-        ? layoutResult.rightEnd.previewForTile(previewTile)
+        ? {
+            ...layoutResult.rightEnd.previewForTile(previewTile),
+            resultingPip: previewTile.a === match.rightEnd ? previewTile.b : previewTile.a,
+          }
         : validSides.includes('right') && !leftPrev && layoutResult.rightEnd
-          ? layoutResult.rightEnd.previewForTile(previewTile)
+          ? {
+              ...layoutResult.rightEnd.previewForTile(previewTile),
+              resultingPip: previewTile.a === match.rightEnd ? previewTile.b : previewTile.a,
+            }
           : null;
 
     return { left: leftPrev, right: rightPrev, isFirstTile: false };
   }, [match, isMyTurn, previewTile, layoutResult]);
+
+  // Expose exact screen->SVG hit testing for drag-and-drop placement
+  useImperativeHandle(
+    ref,
+    () => ({
+      resolveDropSide(clientX: number, clientY: number): BoardSide | null {
+        const svg = boardSvgRef.current;
+        if (!svg) return null;
+        const ctm = svg.getScreenCTM();
+        if (!ctm) return null;
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const world = pt.matrixTransform(ctm.inverse());
+
+        const candidates: Array<{ side: BoardSide; dist: number }> = [];
+        const maxSnapDist = 2.35;
+
+        if (previewTargets.left) {
+          const d = Math.hypot(world.x - previewTargets.left.x, world.y - previewTargets.left.y);
+          if (d <= maxSnapDist) candidates.push({ side: 'left', dist: d });
+        }
+        if (previewTargets.right) {
+          const d = Math.hypot(world.x - previewTargets.right.x, world.y - previewTargets.right.y);
+          if (d <= maxSnapDist) candidates.push({ side: 'right', dist: d });
+        }
+
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => a.dist - b.dist);
+          return candidates[0].side;
+        }
+
+        // Fallback: if dragged cleanly above the bottom hand dock onto the table felt
+        const rect = svg.getBoundingClientRect();
+        const inTableArea =
+          clientX >= rect.left - 24 &&
+          clientX <= rect.right + 24 &&
+          clientY >= rect.top - 24 &&
+          clientY <= rect.bottom + 18;
+        if (!inTableArea) return null;
+
+        if (previewTargets.left && !previewTargets.right) return 'left';
+        if (previewTargets.right && !previewTargets.left) return 'right';
+        if (previewTargets.left && previewTargets.right) {
+          const dL = Math.hypot(world.x - previewTargets.left.x, world.y - previewTargets.left.y);
+          const dR = Math.hypot(world.x - previewTargets.right.x, world.y - previewTargets.right.y);
+          return dL <= dR ? 'left' : 'right';
+        }
+        return null;
+      },
+    }),
+    [previewTargets],
+  );
 
   const latestTileId = useMemo(() => {
     if (!match || match.board.length === 0) return null;
@@ -367,15 +682,56 @@ export default function DominoTable2D({
     return null;
   }, [match]);
 
-  const svgViewBox = useMemo(() => {
+  // Reset camera pan/zoom smoothly on round change
+  useEffect(() => {
+    setPanOffset({ x: 0, y: 0 });
+    setZoomScale(1);
+  }, [match?.roomCode, match?.roundNumber]);
+
+  // Highlight newly changed open end number whenever board updates
+  useEffect(() => {
+    if (!match) return;
+    const prev = prevEndsRef.current;
+    const isSameRound = prev.roomCode === match.roomCode && prev.round === match.roundNumber;
+    if (isSameRound && match.board.length > prev.boardLen) {
+      const leftChanged = prev.left !== match.leftEnd || prev.boardLen === 0;
+      const rightChanged = prev.right !== match.rightEnd || prev.boardLen === 0;
+      if (leftChanged || rightChanged) {
+        setChangedEnds((c) => ({ left: leftChanged, right: rightChanged, seq: c.seq + 1 }));
+      }
+    } else if (!isSameRound || match.board.length === 0) {
+      setChangedEnds({ left: false, right: false, seq: 0 });
+    }
+    prevEndsRef.current = {
+      roomCode: match.roomCode,
+      round: match.roundNumber,
+      boardLen: match.board.length,
+      left: match.leftEnd,
+      right: match.rightEnd,
+    };
+  }, [match?.roomCode, match?.roundNumber, match?.board.length, match?.leftEnd, match?.rightEnd]);
+
+  useEffect(() => {
+    if (!changedEnds.left && !changedEnds.right) return;
+    const t = setTimeout(() => {
+      setChangedEnds((c) => ({ ...c, left: false, right: false }));
+    }, 1600);
+    return () => clearTimeout(t);
+  }, [changedEnds.seq, changedEnds.left, changedEnds.right]);
+
+  // Compute target viewBox (with responsive framing and user pan/zoom)
+  const targetViewBox = useMemo<ViewBoxTuple>(() => {
     const rects: Array<{ x: number; y: number; width: number; height: number }> = [
       ...layoutResult.tiles.map((t) => ({ x: t.x, y: t.y, width: t.width, height: t.height })),
     ];
-    if (previewTargets.left) rects.push(previewTargets.left);
-    if (previewTargets.right) rects.push(previewTargets.right);
+    // Include preview bounds only when selected or actively dragging so subtle hover never twitches camera
+    if (isPreviewSelected || isDraggingTile) {
+      if (previewTargets.left) rects.push(previewTargets.left);
+      if (previewTargets.right) rects.push(previewTargets.right);
+    }
 
     if (rects.length === 0) {
-      return '-5.5 -3.4 11 6.8';
+      return [-3.8 / zoomScale + panOffset.x, -2.3 / zoomScale + panOffset.y, 7.6 / zoomScale, 4.6 / zoomScale];
     }
 
     let minX = Infinity;
@@ -390,25 +746,310 @@ export default function DominoTable2D({
     }
 
     const padX = 1.65;
-    const padY = 1.45;
+    const padY = 1.5;
     minX -= padX;
     maxX += padX;
     minY -= padY;
     maxY += padY;
 
-    const minWidth = 10.5;
-    const minHeight = 5.6;
+    const minWidth = 7.4;
+    const minHeight = 4.6;
     const curW = maxX - minX;
     const curH = maxY - minY;
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    const finalW = Math.max(curW, minWidth);
-    const finalH = Math.max(curH, minHeight);
+    const cx = (minX + maxX) / 2 + panOffset.x;
+    const cy = (minY + maxY) / 2 + panOffset.y;
+    const finalW = Math.max(curW, minWidth) / zoomScale;
+    const finalH = Math.max(curH, minHeight) / zoomScale;
 
-    return `${(cx - finalW / 2).toFixed(3)} ${(cy - finalH / 2).toFixed(3)} ${finalW.toFixed(3)} ${finalH.toFixed(3)}`;
-  }, [layoutResult, previewTargets]);
+    return [cx - finalW / 2, cy - finalH / 2, finalW, finalH];
+  }, [layoutResult, previewTargets, isPreviewSelected, isDraggingTile, panOffset, zoomScale]);
 
+  // Smooth camera viewBox interpolation (zero abrupt jumps)
+  const [animatedViewBox, setAnimatedViewBox] = useState<ViewBoxTuple>(targetViewBox);
+  const currentViewBoxRef = useRef<ViewBoxTuple>(targetViewBox);
+  const targetViewBoxRef = useRef<ViewBoxTuple>(targetViewBox);
+  targetViewBoxRef.current = targetViewBox;
+
+  useEffect(() => {
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced || panDragRef.current) {
+      currentViewBoxRef.current = targetViewBox;
+      setAnimatedViewBox(targetViewBox);
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(48, Math.max(8, now - lastTs));
+      lastTs = now;
+      const cur = currentViewBoxRef.current;
+      const tgt = targetViewBoxRef.current;
+      const alpha = 1 - Math.exp(-0.014 * dt);
+
+      const next: ViewBoxTuple = [
+        cur[0] + (tgt[0] - cur[0]) * alpha,
+        cur[1] + (tgt[1] - cur[1]) * alpha,
+        cur[2] + (tgt[2] - cur[2]) * alpha,
+        cur[3] + (tgt[3] - cur[3]) * alpha,
+      ];
+
+      const maxDiff = Math.max(
+        Math.abs(tgt[0] - next[0]),
+        Math.abs(tgt[1] - next[1]),
+        Math.abs(tgt[2] - next[2]),
+        Math.abs(tgt[3] - next[3]),
+      );
+
+      if (maxDiff < 0.005) {
+        currentViewBoxRef.current = tgt;
+        setAnimatedViewBox(tgt);
+        return;
+      }
+
+      currentViewBoxRef.current = next;
+      setAnimatedViewBox(next);
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [targetViewBox]);
+
+  // Launch realistic flight animation whenever a new tile is placed on the board
+  useEffect(() => {
+    if (!match || gameState === 'title') {
+      prevBoardSnapshotRef.current = { roomCode: '', round: 0, keys: [] };
+      setFlyingTile(null);
+      setHiddenBoardKey(null);
+      return;
+    }
+
+    const keys = match.board.map((b) => `${b.tile.id}_${b.chainIndex}`);
+    const prev = prevBoardSnapshotRef.current;
+    const sameRound =
+      prev.roomCode === match.roomCode &&
+      prev.round === match.roundNumber &&
+      keys.length === prev.keys.length + 1;
+
+    prevBoardSnapshotRef.current = {
+      roomCode: match.roomCode,
+      round: match.roundNumber,
+      keys,
+    };
+
+    if (!sameRound) return;
+
+    const prevSet = new Set(prev.keys);
+    const addedKey = keys.find((k) => !prevSet.has(k));
+    if (!addedKey) return;
+
+    const placedTransform = layoutResult.tiles.find(
+      (t) => `${t.tile.tile.id}_${t.tile.chainIndex}` === addedKey,
+    );
+    if (!placedTransform) return;
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) {
+      onTileSettledRef.current?.(placedTransform.tile.tile.id, placedTransform.tile.isDouble);
+      return;
+    }
+
+    const svg = boardSvgRef.current;
+    if (!svg) return;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return;
+
+    const ptTL = svg.createSVGPoint();
+    ptTL.x = placedTransform.x - placedTransform.width / 2;
+    ptTL.y = placedTransform.y - placedTransform.height / 2;
+    const screenTL = ptTL.matrixTransform(ctm);
+
+    const ptBR = svg.createSVGPoint();
+    ptBR.x = placedTransform.x + placedTransform.width / 2;
+    ptBR.y = placedTransform.y + placedTransform.height / 2;
+    const screenBR = ptBR.matrixTransform(ctm);
+
+    const endW = Math.max(22, screenBR.x - screenTL.x);
+    const endH = Math.max(22, screenBR.y - screenTL.y);
+    const endX = (screenTL.x + screenBR.x) / 2;
+    const endY = (screenTL.y + screenBR.y) / 2;
+
+    // Resolve start position from user's hand/drag origin or opponent's seated badge
+    let startX = window.innerWidth / 2;
+    let startY = window.innerHeight - 96;
+    let startW = Math.min(endW, endH) * 1.15;
+    let startH = startW * 2;
+    let startRotDeg = placedTransform.tile.placedBySeat === mySeatIndex ? -10 : 14;
+
+    const seat = placedTransform.tile.placedBySeat;
+    if (seat === mySeatIndex) {
+      if (
+        playOriginHint &&
+        playOriginHint.tileId === placedTransform.tile.tile.id &&
+        Date.now() - playOriginHint.timestamp < 3000
+      ) {
+        startX = playOriginHint.x;
+        startY = playOriginHint.y;
+        startW = playOriginHint.width;
+        startH = playOriginHint.height;
+        startRotDeg = playOriginHint.isDragDrop ? -6 : -12;
+      } else {
+        const handEl = document.querySelector(`[data-testid="hand-tile-${placedTransform.tile.tile.id}"]`);
+        if (handEl) {
+          const r = handEl.getBoundingClientRect();
+          startX = r.left + r.width / 2;
+          startY = r.top + r.height / 2;
+          startW = r.width;
+          startH = r.height;
+        }
+      }
+    } else {
+      const playerCount = match.players.length;
+      const offset = (seat - mySeatIndex + playerCount) % playerCount;
+      let seatTestId = 'seat-top';
+      if (playerCount === 2) {
+        seatTestId = 'seat-top';
+      } else if (playerCount === 3) {
+        seatTestId = offset === 1 ? 'seat-right' : 'seat-left';
+      } else {
+        seatTestId = offset === 1 ? 'seat-right' : offset === 2 ? 'seat-top' : 'seat-left';
+      }
+      const seatEl = document.querySelector(`[data-testid="${seatTestId}"]`);
+      if (seatEl) {
+        const r = seatEl.getBoundingClientRect();
+        startX = r.left + r.width / 2;
+        startY = r.top + r.height / 2;
+      }
+      startRotDeg = seatTestId === 'seat-left' ? -18 : seatTestId === 'seat-right' ? 18 : 8;
+    }
+
+    // Because RealisticDominoFace defaults to vertical (firstPip top, secondPip bottom),
+    // rotating -90deg maps TOP -> LEFT (firstHalfPip) and BOTTOM -> RIGHT (secondHalfPip) cleanly!
+    const isHoriz = placedTransform.orientation === 'horizontal';
+    const endRotDeg = isHoriz ? -90 : 0;
+    const ownerSkin = match.players[seat]?.activeSkin || activeSkin;
+
+    setHiddenBoardKey(addedKey);
+    setFlyingTile({
+      key: addedKey,
+      firstHalfPip: placedTransform.firstHalfPip,
+      secondHalfPip: placedTransform.secondHalfPip,
+      skinId: ownerSkin,
+      isDouble: placedTransform.tile.isDouble,
+      startX,
+      startY,
+      startW,
+      startH,
+      startRotDeg,
+      endX,
+      endY,
+      endW: isHoriz ? endH : endW,
+      endH: isHoriz ? endW : endH,
+      endRotDeg,
+    });
+  }, [match, gameState, layoutResult, mySeatIndex, activeSkin, playOriginHint]);
+
+  // Execute smooth GPU Web Animation on the flying tile element
+  useEffect(() => {
+    if (!flyingTile) return;
+    const el = flyingElRef.current;
+    if (!el) return;
+
+    const dx = flyingTile.startX - flyingTile.endX;
+    const dy = flyingTile.startY - flyingTile.endY;
+    const scaleStartX = flyingTile.startW / Math.max(1, flyingTile.endW);
+    const scaleStartY = flyingTile.startH / Math.max(1, flyingTile.endH);
+
+    const anim = el.animate(
+      [
+        {
+          transform: `translate3d(${dx}px, ${dy}px, 0) scale(${scaleStartX}, ${scaleStartY}) rotate(${flyingTile.startRotDeg}deg)`,
+          opacity: 0.96,
+        },
+        {
+          transform: `translate3d(${dx * 0.22}px, ${dy * 0.22 - 14}px, 0) scale(1.08) rotate(${(flyingTile.startRotDeg + flyingTile.endRotDeg) * 0.55}deg)`,
+          opacity: 1,
+          offset: 0.62,
+        },
+        {
+          transform: `translate3d(0px, 0px, 0) scale(1, 1) rotate(${flyingTile.endRotDeg}deg)`,
+          opacity: 1,
+        },
+      ],
+      {
+        duration: 255,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        fill: 'forwards',
+      },
+    );
+
+    const tileId = flyingTile.key.split('_')[0];
+    const isDbl = flyingTile.isDouble;
+
+    anim.onfinish = () => {
+      setHiddenBoardKey(null);
+      setFlyingTile(null);
+      onTileSettledRef.current?.(tileId, isDbl);
+    };
+
+    const safety = setTimeout(() => {
+      setHiddenBoardKey(null);
+      setFlyingTile(null);
+    }, 340);
+
+    return () => {
+      clearTimeout(safety);
+      anim.cancel();
+    };
+  }, [flyingTile]);
+
+  // Felt Pan Handlers (touch & mouse)
+  const handleFeltPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button > 0 || gameState !== 'playing') return;
+    panDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: panOffset.x,
+      origY: panOffset.y,
+      moved: false,
+    };
+  }, [gameState, panOffset]);
+
+  const handleFeltPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || !boardSvgRef.current) return;
+    const dxPx = e.clientX - drag.startX;
+    const dyPx = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dxPx, dyPx) < 7) return;
+    drag.moved = true;
+
+    const rect = boardSvgRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const [, , vw, vh] = currentViewBoxRef.current;
+    const scale = Math.max(vw / rect.width, vh / rect.height);
+    const maxPan = 7;
+    const nextX = Math.max(-maxPan, Math.min(maxPan, drag.origX - dxPx * scale));
+    const nextY = Math.max(-maxPan, Math.min(maxPan, drag.origY - dyPx * scale));
+    setPanOffset({ x: nextX, y: nextY });
+  }, []);
+
+  const handleFeltPointerUp = useCallback(() => {
+    const drag = panDragRef.current;
+    panDragRef.current = null;
+    if (drag && !drag.moved && isPreviewSelected) {
+      onDeselectTile?.();
+    }
+  }, [isPreviewSelected, onDeselectTile]);
+
+  const viewBoxStr = `${animatedViewBox[0].toFixed(3)} ${animatedViewBox[1].toFixed(3)} ${animatedViewBox[2].toFixed(3)} ${animatedViewBox[3].toFixed(3)}`;
   const boneyardCount = match?.boneyardCount ?? match?.boneyard.length ?? 0;
+  const hasManualCamera = Math.abs(panOffset.x) > 0.08 || Math.abs(panOffset.y) > 0.08 || Math.abs(zoomScale - 1) > 0.04;
 
   return (
     <div
@@ -418,12 +1059,14 @@ export default function DominoTable2D({
     >
       {/* Outer Carved Wood Frame */}
       <div
-        className="relative w-full h-full rounded-[20px] sm:rounded-[28px] p-2 sm:p-3.5 md:p-4 shadow-[inset_0_2px_22px_rgba(0,0,0,0.85),0_20px_50px_rgba(0,0,0,0.92)] overflow-hidden"
+        className="relative w-full h-full rounded-[20px] sm:rounded-[28px] p-2 sm:p-3.5 md:p-4 shadow-[inset_0_2px_22px_rgba(0,0,0,0.85)] overflow-hidden"
         style={{
-          background: `linear-gradient(145deg, ${theme.woodColor} 0%, ${theme.woodColorDark} 100%)`,
-          backgroundImage: 'url(/src/assets/images/mahogany_wood_tile_1796370590434.jpg)',
-          backgroundBlendMode: theme.id === 'emerald_mahogany' ? 'multiply' : 'soft-light',
-          backgroundSize: '360px 360px',
+          backgroundColor: theme.woodColorDark,
+          backgroundImage:
+            gameState !== 'title'
+              ? `url(/src/assets/images/mahogany_wood_tile_1796370590434.jpg), linear-gradient(145deg, ${theme.woodColor} 0%, ${theme.woodColorDark} 100%)`
+              : `linear-gradient(145deg, ${theme.woodColor} 0%, ${theme.woodColorDark} 100%)`,
+          backgroundSize: gameState !== 'title' ? '360px 360px, 100% 100%' : '100% 100%',
         }}
       >
         {/* Ornate Corner Brass Medallions */}
@@ -434,21 +1077,23 @@ export default function DominoTable2D({
 
         {/* Brass Inlay Rail + Baize Felt Surface */}
         <div
-          className="relative w-full h-full rounded-[14px] sm:rounded-[20px] border-[2px] sm:border-[3px] overflow-hidden shadow-[inset_0_0_70px_rgba(0,0,0,0.65)]"
+          className="relative w-full h-full rounded-[14px] sm:rounded-[20px] border-[2px] sm:border-[3px] overflow-hidden shadow-[inset_0_0_48px_rgba(0,0,0,0.6)]"
           style={{
             borderColor: theme.trimColor,
-            background: `radial-gradient(ellipse at 50% 45%, ${theme.feltColor} 0%, ${theme.feltColorEdge} 100%)`,
+            backgroundColor: theme.feltColorEdge,
+            backgroundImage: `radial-gradient(ellipse at 50% 45%, ${theme.feltColor} 0%, ${theme.feltColorEdge} 100%)`,
           }}
         >
-          {/* Woven baize felt texture */}
-          <div
-            className="absolute inset-0 pointer-events-none opacity-35"
-            style={{
-              backgroundImage: 'url(/src/assets/images/baize_felt_tile_1796370590490.jpg)',
-              backgroundSize: '320px 320px',
-              mixBlendMode: 'overlay',
-            }}
-          />
+          {/* Woven baize felt texture (lightweight during gameplay) */}
+          {gameState !== 'title' && (
+            <div
+              className="absolute inset-0 pointer-events-none opacity-20"
+              style={{
+                backgroundImage: 'url(/src/assets/images/baize_felt_tile_1796370590490.jpg)',
+                backgroundSize: '320px 320px',
+              }}
+            />
+          )}
 
           {/* Subtle Inner Double-Line Casino Felt Trim */}
           <div
@@ -457,9 +1102,7 @@ export default function DominoTable2D({
           />
 
           {/* Center Club Medallion Watermark on Felt */}
-          <div
-            className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-[0.06]"
-          >
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-[0.06]">
             <div
               className="w-48 h-48 sm:w-64 sm:h-64 rounded-full border-4 flex items-center justify-center font-display text-2xl sm:text-3xl font-bold tracking-widest uppercase text-center"
               style={{ borderColor: theme.trimColor, color: theme.trimColor }}
@@ -481,7 +1124,6 @@ export default function DominoTable2D({
                   aria-hidden="true"
                 >
                   <SvgSkinDefs usedSkinIds={usedSkinIds} />
-                  {/* Decorative Casino Chips Stack in Corner */}
                   <g transform="translate(-4.7, -1.9)">
                     <circle cx="0" cy="0" r="0.45" fill={theme.trimColor} stroke="#0a0f0d" strokeWidth="0.06" />
                     <circle cx="0" cy="0" r="0.3" fill="none" stroke="#0a0f0d" strokeDasharray="0.12 0.08" strokeWidth="0.05" />
@@ -499,6 +1141,7 @@ export default function DominoTable2D({
                       firstHalfPip={item.firstHalfPip}
                       secondHalfPip={item.secondHalfPip}
                       skinId={activeSkin}
+                      isDouble={item.tile.isDouble}
                     />
                   ))}
                 </svg>
@@ -508,9 +1151,17 @@ export default function DominoTable2D({
 
           {/* SCREEN 2: PLAYING 2D OVERHEAD DOMINO BOARD (ADAPTIVE ACROSS PHONE / TABLET / PC) */}
           {gameState !== 'title' && match && (
-            <div className="absolute inset-x-[78px] sm:inset-x-44 lg:inset-x-56 top-28 sm:top-28 bottom-40 sm:bottom-44 flex items-center justify-center">
+            <div
+              onPointerDown={handleFeltPointerDown}
+              onPointerMove={handleFeltPointerMove}
+              onPointerUp={handleFeltPointerUp}
+              onPointerCancel={handleFeltPointerUp}
+              style={{ touchAction: 'none' }}
+              className="absolute inset-x-2 sm:inset-x-36 lg:inset-x-48 top-[132px] sm:top-24 bottom-[190px] sm:bottom-40 flex items-center justify-center cursor-grab active:cursor-grabbing"
+            >
               <svg
-                viewBox={svgViewBox}
+                ref={boardSvgRef}
+                viewBox={viewBoxStr}
                 className="w-full h-full select-none"
                 preserveAspectRatio="xMidYMid meet"
                 data-testid="domino-board-svg"
@@ -520,14 +1171,14 @@ export default function DominoTable2D({
                 {match.board.length === 0 && !previewTargets.left && (
                   <g>
                     <rect
-                      x={-1.15}
+                      x={-1.25}
                       y={-0.65}
-                      width={2.3}
+                      width={2.5}
                       height={1.3}
-                      rx={0.12}
-                      fill="rgba(13,24,21,0.35)"
+                      rx={0.14}
+                      fill="rgba(13,24,21,0.38)"
                       stroke={theme.trimColor}
-                      strokeOpacity={0.5}
+                      strokeOpacity={0.55}
                       strokeWidth={0.03}
                       strokeDasharray="0.14 0.08"
                     />
@@ -536,8 +1187,8 @@ export default function DominoTable2D({
                       y={0.06}
                       textAnchor="middle"
                       fill="#f5efe6"
-                      fillOpacity={0.7}
-                      fontSize="0.26"
+                      fillOpacity={0.78}
+                      fontSize="0.24"
                       fontWeight="600"
                       fontFamily="Plus Jakarta Sans, sans-serif"
                     >
@@ -560,37 +1211,53 @@ export default function DominoTable2D({
                       firstHalfPip={item.firstHalfPip}
                       secondHalfPip={item.secondHalfPip}
                       skinId={ownerSkin}
+                      isDouble={item.tile.isDouble}
                       isLatest={tileKey === latestTileId}
+                      isHidden={tileKey === hiddenBoardKey}
                       testId={`board-tile-${item.tile.tile.id}`}
                     />
                   );
                 })}
 
-                {isMyTurn && match.board.length > 0 && !previewTargets.left && !previewTargets.right && (
+                {/* Always-visible Left & Right End Pip Indicators + Changed End Pop */}
+                {match.board.length > 0 && (
                   <>
-                    {layoutResult.leftEnd && (() => {
+                    {layoutResult.leftEnd && !previewTargets.left && (() => {
                       const pos = getEndBadgeOffset(
                         layoutResult.leftEnd.dir,
                         layoutResult.leftEnd.edgeX,
                         layoutResult.leftEnd.edgeY,
+                        changedEnds.left ? 0.48 : 0.4,
                       );
+                      const isChanged = changedEnds.left;
                       return (
-                        <g>
+                        <g data-testid="board-end-left-badge">
+                          {isChanged && (
+                            <circle
+                              cx={pos.x}
+                              cy={pos.y}
+                              r={0.34}
+                              fill="rgba(244,208,111,0.22)"
+                              stroke="#fff1b8"
+                              strokeWidth={0.025}
+                            />
+                          )}
                           <circle
                             cx={pos.x}
                             cy={pos.y}
-                            r={0.22}
-                            fill="#0d1815"
-                            stroke="#f4d06f"
-                            strokeWidth={0.03}
+                            r={isChanged ? 0.25 : 0.21}
+                            fill={isChanged ? '#f4d06f' : '#0b1814'}
+                            stroke={isChanged ? '#fff5cb' : '#d4af37'}
+                            strokeOpacity={isChanged ? 1 : isMyTurn ? 0.9 : 0.48}
+                            strokeWidth={0.032}
                           />
                           <text
                             x={pos.x}
                             y={pos.y + 0.08}
                             textAnchor="middle"
-                            fill="#f4d06f"
-                            fontSize="0.23"
-                            fontWeight="700"
+                            fill={isChanged ? '#111513' : '#f4d06f'}
+                            fontSize="0.22"
+                            fontWeight="800"
                             fontFamily="JetBrains Mono, monospace"
                           >
                             {layoutResult.leftEnd.pip}
@@ -598,29 +1265,43 @@ export default function DominoTable2D({
                         </g>
                       );
                     })()}
-                    {layoutResult.rightEnd && (() => {
+
+                    {layoutResult.rightEnd && !previewTargets.right && (() => {
                       const pos = getEndBadgeOffset(
                         layoutResult.rightEnd.dir,
                         layoutResult.rightEnd.edgeX,
                         layoutResult.rightEnd.edgeY,
+                        changedEnds.right ? 0.48 : 0.4,
                       );
+                      const isChanged = changedEnds.right;
                       return (
-                        <g>
+                        <g data-testid="board-end-right-badge">
+                          {isChanged && (
+                            <circle
+                              cx={pos.x}
+                              cy={pos.y}
+                              r={0.34}
+                              fill="rgba(244,208,111,0.22)"
+                              stroke="#fff1b8"
+                              strokeWidth={0.025}
+                            />
+                          )}
                           <circle
                             cx={pos.x}
                             cy={pos.y}
-                            r={0.22}
-                            fill="#0d1815"
-                            stroke="#f4d06f"
-                            strokeWidth={0.03}
+                            r={isChanged ? 0.25 : 0.21}
+                            fill={isChanged ? '#f4d06f' : '#0b1814'}
+                            stroke={isChanged ? '#fff5cb' : '#d4af37'}
+                            strokeOpacity={isChanged ? 1 : isMyTurn ? 0.9 : 0.48}
+                            strokeWidth={0.032}
                           />
                           <text
                             x={pos.x}
                             y={pos.y + 0.08}
                             textAnchor="middle"
-                            fill="#f4d06f"
-                            fontSize="0.23"
-                            fontWeight="700"
+                            fill={isChanged ? '#111513' : '#f4d06f'}
+                            fontSize="0.22"
+                            fontWeight="800"
                             fontFamily="JetBrains Mono, monospace"
                           >
                             {layoutResult.rightEnd.pip}
@@ -641,8 +1322,12 @@ export default function DominoTable2D({
                     firstHalfPip={previewTargets.left.firstHalfPip}
                     secondHalfPip={previewTargets.left.secondHalfPip}
                     skinId={activeSkin}
+                    isDouble={previewTargets.left.firstHalfPip === previewTargets.left.secondHalfPip}
                     isGhost
-                    isClickable={isPreviewSelected}
+                    isDragHover={dragHoverSide === 'left'}
+                    isClickable={isPreviewSelected || isDraggingTile}
+                    ghostSideLabel={previewTargets.isFirstTile ? 'SALIDA' : 'IZQ'}
+                    resultingEndPip={previewTargets.left.resultingPip}
                     onClick={() => onSelectEnd('left')}
                     testId="place-left"
                   />
@@ -657,13 +1342,53 @@ export default function DominoTable2D({
                     firstHalfPip={previewTargets.right.firstHalfPip}
                     secondHalfPip={previewTargets.right.secondHalfPip}
                     skinId={activeSkin}
+                    isDouble={previewTargets.right.firstHalfPip === previewTargets.right.secondHalfPip}
                     isGhost
-                    isClickable={isPreviewSelected}
+                    isDragHover={dragHoverSide === 'right'}
+                    isClickable={isPreviewSelected || isDraggingTile}
+                    ghostSideLabel="DER"
+                    resultingEndPip={previewTargets.right.resultingPip}
                     onClick={() => onSelectEnd('right')}
                     testId="place-right"
                   />
                 )}
               </svg>
+            </div>
+          )}
+
+          {/* Camera Zoom / Re-center Controls for Long Chains */}
+          {gameState !== 'title' && match && match.board.length > 0 && (
+            <div className="pointer-events-auto absolute bottom-[188px] sm:bottom-48 left-2 sm:left-4 z-10 flex items-center gap-1 p-1 rounded-xl bg-[#0d1815]/88 border border-white/15 shadow-lg">
+              <button
+                type="button"
+                aria-label="Alejar mesa"
+                onClick={() => setZoomScale((z) => Math.max(0.68, Number((z - 0.14).toFixed(2))))}
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-[#d5cec2] hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Acercar mesa"
+                onClick={() => setZoomScale((z) => Math.min(1.65, Number((z + 0.14).toFixed(2))))}
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-[#d5cec2] hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+              {hasManualCamera && (
+                <button
+                  type="button"
+                  data-testid="recenter-board-btn"
+                  onClick={() => {
+                    setPanOffset({ x: 0, y: 0 });
+                    setZoomScale(1);
+                  }}
+                  className="px-2 h-7 rounded-lg flex items-center gap-1 text-[10px] font-semibold text-[#f4d06f] hover:bg-white/10 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span className="hidden sm:inline">Centrar</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -674,7 +1399,7 @@ export default function DominoTable2D({
               data-testid="draw-btn"
               disabled={!canDrawFromBoneyard}
               onClick={onDrawBoneyard}
-              className={`absolute top-24 sm:top-16 right-3 sm:right-5 z-10 flex items-center gap-2 px-3 py-1.5 sm:py-2 rounded-xl border text-xs font-semibold transition-all ${
+              className={`pointer-events-auto absolute bottom-[188px] sm:bottom-auto sm:top-16 right-2 sm:right-5 z-10 flex items-center gap-2 px-3 py-1.5 sm:py-2 rounded-xl border text-xs font-semibold transition-all ${
                 canDrawFromBoneyard
                   ? 'bg-[#d4af37] text-[#111513] border-[#fff2b2] shadow-[0_0_20px_rgba(244,208,111,0.45)] cursor-pointer hover:bg-[#e5c24f]'
                   : 'bg-[#0d1815]/88 text-[#d5cec2] border-white/15 cursor-default'
@@ -690,9 +1415,37 @@ export default function DominoTable2D({
               </span>
             </button>
           )}
-
         </div>
       </div>
+
+      {/* Smooth GPU-Composited Flying Tile Layer */}
+      {flyingTile && (
+        <div
+          ref={flyingElRef}
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: flyingTile.endX - flyingTile.endW / 2,
+            top: flyingTile.endY - flyingTile.endH / 2,
+            width: flyingTile.endW,
+            height: flyingTile.endH,
+            zIndex: 45,
+            pointerEvents: 'none',
+            willChange: 'transform, opacity',
+          }}
+        >
+          <RealisticDominoFace
+            firstPip={flyingTile.firstHalfPip}
+            secondPip={flyingTile.secondHalfPip}
+            skinId={flyingTile.skinId}
+            orientation="vertical"
+            isDouble={flyingTile.isDouble}
+            highlighted
+          />
+        </div>
+      )}
     </div>
   );
-}
+});
+
+export default DominoTable2D;

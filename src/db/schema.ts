@@ -9,9 +9,47 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 
+export interface MissionStats {
+  roundsWon: number;
+  matchesPlayed: number;
+  matchesWon: number;
+  closedWins: number;
+  highPipWins: number;
+  paseCorridoCount: number;
+  weeklyMatches: number;
+  weeklyWins: number;
+  weeklyTeamWins: number;
+}
+
+export interface MissionProgressState {
+  dateKey: string;
+  weekKey: string;
+  stats: MissionStats;
+  claimedIds: string[];
+}
+
+export const DEFAULT_MISSION_PROGRESS: MissionProgressState = {
+  dateKey: '',
+  weekKey: '',
+  stats: {
+    roundsWon: 0,
+    matchesPlayed: 0,
+    matchesWon: 0,
+    closedWins: 0,
+    highPipWins: 0,
+    paseCorridoCount: 0,
+    weeklyMatches: 0,
+    weeklyWins: 0,
+    weeklyTeamWins: 0,
+  },
+  claimedIds: [],
+};
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
+  username: text('username'),
+  passwordHash: text('password_hash').notNull().default(''),
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default('Jugador'),
   avatarUrl: text('avatar_url').notNull().default(''),
@@ -30,15 +68,53 @@ export const users = pgTable('users', {
   activeTableTheme: text('active_table_theme').notNull().default('emerald_mahogany'),
   unlockedThemes: jsonb('unlocked_themes').$type<string[]>().notNull().default(['emerald_mahogany']),
   lastDailyClaim: text('last_daily_claim').notNull().default(''),
+  loginStreak: integer('login_streak').notNull().default(0),
+  lastWelcomeClaimDate: text('last_welcome_claim_date').notNull().default(''),
+  missionProgress: jsonb('mission_progress')
+    .$type<MissionProgressState>()
+    .notNull()
+    .default(DEFAULT_MISSION_PROGRESS),
   role: text('role').notNull().default('user'), // 'user' | 'admin'
+  isBanned: boolean('is_banned').notNull().default(false),
+  banReason: text('ban_reason').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const friendships = pgTable('friendships', {
+  id: serial('id').primaryKey(),
+  requesterUid: text('requester_uid').notNull(),
+  addresseeUid: text('addressee_uid').notNull(),
+  status: text('status').notNull().default('pending'), // 'pending' | 'accepted'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const chatMessages = pgTable('chat_messages', {
+  id: serial('id').primaryKey(),
+  channelType: text('channel_type').notNull().default('global'), // 'global' | 'private'
+  senderUid: text('sender_uid').notNull(),
+  senderName: text('sender_name').notNull(),
+  senderAvatar: text('sender_avatar').notNull().default(''),
+  senderLevel: integer('sender_level').notNull().default(1),
+  recipientUid: text('recipient_uid'),
+  text: text('text').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const appSettings = pgTable('app_settings', {
   key: text('key').primaryKey(),
   value: text('value').notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const clubNews = pgTable('club_news', {
+  id: serial('id').primaryKey(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  authorUid: text('author_uid').notNull(),
+  authorName: text('author_name').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const matches = pgTable('matches', {
@@ -78,7 +154,9 @@ export const tournaments = pgTable('tournaments', {
   entryFee: integer('entry_fee').notNull().default(250),
   prizePool: integer('prize_pool').notNull().default(1000),
   maxPlayers: integer('max_players').notNull().default(8),
-  status: text('status').notNull().default('open'), // 'open' | 'active' | 'completed'
+  status: text('status').notNull().default('open'), // 'open' | 'starting' | 'active' | 'completed'
+  startsAt: timestamp('starts_at'),
+  preNotified: boolean('pre_notified').notNull().default(false),
   bracket: jsonb('bracket').$type<{
     rounds: Array<{
       roundNumber: number;
@@ -104,6 +182,7 @@ export const tournamentEntries = pgTable('tournament_entries', {
   userUid: text('user_uid').notNull(),
   displayName: text('display_name').notNull(),
   seed: integer('seed').notNull().default(1),
+  status: text('status').notNull().default('enrolled'), // 'enrolled' | 'accepted' | 'rejected'
   eliminatedRound: integer('eliminated_round'),
   joinedAt: timestamp('joined_at').defaultNow().notNull(),
 });

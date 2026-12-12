@@ -24,6 +24,7 @@ export interface PlayerState {
   isBot: boolean;
   connected: boolean;
   hand: DominoTile[];
+  handCount?: number;
   score: number;
   elo: number;
   rankTier: string;
@@ -33,19 +34,29 @@ export interface PlayerState {
 
 export type GameMode = 'casual' | 'ranked' | 'tournament' | 'private';
 
+export type RuleVariant = 'classic' | 'turbo' | 'capicua_x2' | 'pase_doble';
+
+export type RoomVisibility = 'public' | 'private';
+
+export function getTurnDurationMs(ruleVariant?: RuleVariant): number {
+  return ruleVariant === 'turbo' ? 12000 : 25000;
+}
+
 export interface RoundSummary {
   roundNumber: number;
   winnerSeat: number | null; // null if tied blocked game
   winnerName: string;
-  reason: 'domino' | 'blocked' | 'tie_blocked';
+  reason: 'domino' | 'blocked' | 'tie_blocked' | 'pase_corrido' | 'forfeit';
   pointsAwarded: number;
   capicua: boolean;
   remainingPipsBySeat: Record<number, number>;
+  forfeitLostByName?: string;
 }
 
 export interface DominoMatchState {
   roomCode: string;
   mode: GameMode;
+  ruleVariant?: RuleVariant;
   playerCount: 2 | 3 | 4;
   teamMode: boolean;
   teamScores: [number, number];
@@ -62,10 +73,13 @@ export interface DominoMatchState {
   rightEnd: number | null;
   currentTurnSeat: number;
   consecutivePasses: number;
+  lastPlaySeat: number | null;
+  passesSinceLastPlay: number;
   lastActionText: string;
   lastRoundSummary: RoundSummary | null;
   winnerSeat: number | null;
   turnDeadlineMs: number;
+  forfeitLostByUid?: string;
 }
 
 export function createFullSet(): DominoTile[] {
@@ -181,15 +195,18 @@ export function startNewRound(
     rightEnd: null,
     currentTurnSeat: starterSeat,
     consecutivePasses: 0,
+    lastPlaySeat: null,
+    passesSinceLastPlay: 0,
     lastActionText,
     lastRoundSummary: null,
-    turnDeadlineMs: Date.now() + 25000,
+    turnDeadlineMs: Date.now() + getTurnDurationMs(state.ruleVariant),
   };
 }
 
 export function createMatchState(params: {
   roomCode: string;
   mode: GameMode;
+  ruleVariant?: RuleVariant;
   playerCount: 2 | 3 | 4;
   teamMode?: boolean;
   targetScore?: number;
@@ -198,6 +215,7 @@ export function createMatchState(params: {
   rng?: () => number;
 }): DominoMatchState {
   const ante = params.anteCoins ?? (params.mode === 'ranked' ? 150 : params.mode === 'tournament' ? 250 : 75);
+  const ruleVariant: RuleVariant = params.ruleVariant ?? 'classic';
   const isTeamMode = Boolean(params.teamMode && params.playerCount === 4);
   const basePlayers: PlayerState[] = params.players.map((p, idx) => ({
     ...p,
@@ -209,6 +227,7 @@ export function createMatchState(params: {
   const initialState: DominoMatchState = {
     roomCode: params.roomCode,
     mode: params.mode,
+    ruleVariant,
     playerCount: params.playerCount,
     teamMode: isTeamMode,
     teamScores: [0, 0],
@@ -225,10 +244,12 @@ export function createMatchState(params: {
     rightEnd: null,
     currentTurnSeat: 0,
     consecutivePasses: 0,
+    lastPlaySeat: null,
+    passesSinceLastPlay: 0,
     lastActionText: 'Mesa lista',
     lastRoundSummary: null,
     winnerSeat: null,
-    turnDeadlineMs: Date.now() + 25000,
+    turnDeadlineMs: Date.now() + getTurnDurationMs(ruleVariant),
   };
 
   return startNewRound(initialState, undefined, params.rng);
@@ -239,6 +260,7 @@ export interface MoveResult {
   playedTile?: PlacedTile;
   drewTile?: DominoTile;
   passed?: boolean;
+  passBonusAwarded?: { seat: number; points: number; displayName: string };
   error?: string;
 }
 
@@ -354,7 +376,8 @@ export function playTileMove(
       (tile.a === state.rightEnd || tile.b === state.rightEnd) &&
       state.leftEnd !== state.rightEnd;
 
-    const pointsAwarded = opponentPips + (capicua ? 25 : 0);
+    const capicuaBonus = state.ruleVariant === 'capicua_x2' ? 50 : 25;
+    const pointsAwarded = opponentPips + (capicua ? capicuaBonus : 0);
 
     if (state.teamMode) {
       const nextTeamScores: [number, number] = [...state.teamScores] as [number, number];
@@ -440,8 +463,10 @@ export function playTileMove(
       rightEnd: nextRightEnd,
       currentTurnSeat: nextSeat,
       consecutivePasses: 0,
+      lastPlaySeat: seat,
+      passesSinceLastPlay: 0,
       lastActionText: `${player.displayName} jugó [${tile.a}|${tile.b}]`,
-      turnDeadlineMs: Date.now() + 25000,
+      turnDeadlineMs: Date.now() + getTurnDurationMs(state.ruleVariant),
     },
   };
 }
@@ -473,7 +498,7 @@ export function drawFromBoneyardMove(state: DominoMatchState, seat: number): Mov
       players: nextPlayers,
       boneyard: restBoneyard,
       lastActionText: `${player.displayName} robó del pozo (${restBoneyard.length} restantes)`,
-      turnDeadlineMs: Date.now() + 25000,
+      turnDeadlineMs: Date.now() + getTurnDurationMs(state.ruleVariant),
     },
   };
 }
@@ -494,15 +519,104 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
   }
 
   const nextPasses = state.consecutivePasses + 1;
+  const nextPassesSincePlay = (state.passesSinceLastPlay ?? 0) + 1;
+  const nextSeat = (seat + 1) % state.players.length;
+
+  let updatedPlayers = state.players;
+  const nextTeamScores: [number, number] = [...state.teamScores] as [number, number];
+  let passBonusAwarded: { seat: number; points: number; displayName: string } | undefined;
+
+  // Dominican rule: if every other player passed since the last tile was played ("dar la vuelta / pase corrido"), award +30 pts (+50 in pase_doble)
+  const paseBonusPts = state.ruleVariant === 'pase_doble' ? 50 : 30;
+  if (
+    state.lastPlaySeat !== null &&
+    state.players.length >= 2 &&
+    nextPassesSincePlay === state.players.length - 1 &&
+    nextSeat === state.lastPlaySeat
+  ) {
+    const makerSeat = state.lastPlaySeat;
+    const maker = state.players[makerSeat];
+    if (maker) {
+      passBonusAwarded = { seat: makerSeat, points: paseBonusPts, displayName: maker.displayName };
+      if (state.teamMode && state.players.length === 4) {
+        const bonusTeam = (makerSeat % 2) as 0 | 1;
+        nextTeamScores[bonusTeam] += paseBonusPts;
+        updatedPlayers = state.players.map((p) => ({
+          ...p,
+          score: nextTeamScores[p.seat % 2],
+        }));
+
+        if (nextTeamScores[bonusTeam] >= state.targetScore) {
+          const pairLabel = bonusTeam === 0 ? 'Pareja 1' : 'Pareja 2';
+          const remainingPipsBySeat: Record<number, number> = {};
+          for (const p of updatedPlayers) remainingPipsBySeat[p.seat] = handPipSum(p.hand);
+          return {
+            passed: true,
+            passBonusAwarded,
+            state: {
+              ...state,
+              players: updatedPlayers,
+              teamScores: nextTeamScores,
+              winnerTeam: bonusTeam,
+              winnerSeat: makerSeat,
+              consecutivePasses: nextPasses,
+              passesSinceLastPlay: 0,
+              phase: 'match_end',
+              lastActionText: `¡PASE CORRIDO (+${paseBonusPts} pts)! ${maker.displayName} (${pairLabel}) hace pasar a todos y gana la partida`,
+              lastRoundSummary: {
+                roundNumber: state.roundNumber,
+                winnerSeat: makerSeat,
+                winnerName: `${maker.displayName} (${pairLabel})`,
+                reason: 'pase_corrido',
+                pointsAwarded: paseBonusPts,
+                capicua: false,
+                remainingPipsBySeat,
+              },
+            },
+          };
+        }
+      } else {
+        updatedPlayers = state.players.map((p) =>
+          p.seat === makerSeat ? { ...p, score: p.score + paseBonusPts } : p,
+        );
+        if (updatedPlayers[makerSeat].score >= state.targetScore) {
+          const remainingPipsBySeat: Record<number, number> = {};
+          for (const p of updatedPlayers) remainingPipsBySeat[p.seat] = handPipSum(p.hand);
+          return {
+            passed: true,
+            passBonusAwarded,
+            state: {
+              ...state,
+              players: updatedPlayers,
+              winnerSeat: makerSeat,
+              consecutivePasses: nextPasses,
+              passesSinceLastPlay: 0,
+              phase: 'match_end',
+              lastActionText: `¡PASE CORRIDO (+${paseBonusPts} pts)! ${maker.displayName} hace pasar a todos y gana la partida`,
+              lastRoundSummary: {
+                roundNumber: state.roundNumber,
+                winnerSeat: makerSeat,
+                winnerName: maker.displayName,
+                reason: 'pase_corrido',
+                pointsAwarded: paseBonusPts,
+                capicua: false,
+                remainingPipsBySeat,
+              },
+            },
+          };
+        }
+      }
+    }
+  }
 
   // Check Trancado (Blocked game)
-  if (nextPasses >= state.players.length) {
+  if (nextPasses >= updatedPlayers.length) {
     const remainingPipsBySeat: Record<number, number> = {};
-    for (const p of state.players) {
+    for (const p of updatedPlayers) {
       remainingPipsBySeat[p.seat] = handPipSum(p.hand);
     }
 
-    if (state.teamMode && state.players.length === 4) {
+    if (state.teamMode && updatedPlayers.length === 4) {
       const team0Pips = (remainingPipsBySeat[0] ?? 0) + (remainingPipsBySeat[2] ?? 0);
       const team1Pips = (remainingPipsBySeat[1] ?? 0) + (remainingPipsBySeat[3] ?? 0);
 
@@ -511,9 +625,8 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
         const pointsAwarded = winTeam === 0 ? team1Pips : team0Pips;
         const winPairLabel = winTeam === 0 ? 'Pareja 1' : 'Pareja 2';
         const winSeat = winTeam;
-        const nextTeamScores: [number, number] = [...state.teamScores] as [number, number];
         nextTeamScores[winTeam] += pointsAwarded;
-        const updatedPlayers = state.players.map((p) => ({
+        const finalPlayers = updatedPlayers.map((p) => ({
           ...p,
           score: nextTeamScores[p.seat % 2],
         }));
@@ -521,12 +634,14 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
 
         return {
           passed: true,
+          passBonusAwarded,
           state: {
             ...state,
-            players: updatedPlayers,
+            players: finalPlayers,
             teamScores: nextTeamScores,
             winnerTeam: didTeamWin ? winTeam : null,
             consecutivePasses: nextPasses,
+            passesSinceLastPlay: 0,
             phase: didTeamWin ? 'match_end' : 'round_end',
             winnerSeat: didTeamWin ? winSeat : null,
             lastActionText: `¡TRANCA! Gana ${winPairLabel} (${Math.min(team0Pips, team1Pips)} vs ${Math.max(team0Pips, team1Pips)} pts, +${pointsAwarded})`,
@@ -545,9 +660,13 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
 
       return {
         passed: true,
+        passBonusAwarded,
         state: {
           ...state,
+          players: updatedPlayers,
+          teamScores: nextTeamScores,
           consecutivePasses: nextPasses,
+          passesSinceLastPlay: 0,
           phase: 'round_end',
           lastActionText: `¡TRANCA EMPATADA! (${team0Pips} pts por pareja)`,
           lastRoundSummary: {
@@ -566,7 +685,7 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
     let minPips = Infinity;
     let minSeats: number[] = [];
 
-    for (const p of state.players) {
+    for (const p of updatedPlayers) {
       const pips = remainingPipsBySeat[p.seat];
       if (pips < minPips) {
         minPips = pips;
@@ -579,29 +698,31 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
     if (minSeats.length === 1) {
       const winnerSeat = minSeats[0];
       let pointsAwarded = 0;
-      for (const p of state.players) {
+      for (const p of updatedPlayers) {
         if (p.seat !== winnerSeat) {
           pointsAwarded += remainingPipsBySeat[p.seat];
         }
       }
-      const updatedPlayers = state.players.map((p) =>
+      const finalPlayers = updatedPlayers.map((p) =>
         p.seat === winnerSeat ? { ...p, score: p.score + pointsAwarded } : p,
       );
-      const matchWinner = updatedPlayers[winnerSeat].score >= state.targetScore ? winnerSeat : null;
+      const matchWinner = finalPlayers[winnerSeat].score >= state.targetScore ? winnerSeat : null;
 
       return {
         passed: true,
+        passBonusAwarded,
         state: {
           ...state,
-          players: updatedPlayers,
+          players: finalPlayers,
           consecutivePasses: nextPasses,
+          passesSinceLastPlay: 0,
           phase: matchWinner !== null ? 'match_end' : 'round_end',
           winnerSeat: matchWinner,
-          lastActionText: `¡TRANCA! Gana ${updatedPlayers[winnerSeat].displayName} con ${minPips} pts en mano (+${pointsAwarded})`,
+          lastActionText: `¡TRANCA! Gana ${finalPlayers[winnerSeat].displayName} con ${minPips} pts en mano (+${pointsAwarded})`,
           lastRoundSummary: {
             roundNumber: state.roundNumber,
             winnerSeat,
-            winnerName: updatedPlayers[winnerSeat].displayName,
+            winnerName: finalPlayers[winnerSeat].displayName,
             reason: 'blocked',
             pointsAwarded,
             capicua: false,
@@ -613,9 +734,12 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
 
     return {
       passed: true,
+      passBonusAwarded,
       state: {
         ...state,
+        players: updatedPlayers,
         consecutivePasses: nextPasses,
+        passesSinceLastPlay: 0,
         phase: 'round_end',
         lastActionText: `¡TRANCA EMPATADA! (${minPips} pts en mano)`,
         lastRoundSummary: {
@@ -631,15 +755,20 @@ export function passTurnMove(state: DominoMatchState, seat: number): MoveResult 
     };
   }
 
-  const nextSeat = (seat + 1) % state.players.length;
   return {
     passed: true,
+    passBonusAwarded,
     state: {
       ...state,
+      players: updatedPlayers,
+      teamScores: nextTeamScores,
       currentTurnSeat: nextSeat,
       consecutivePasses: nextPasses,
-      lastActionText: `${player.displayName} pasó turno`,
-      turnDeadlineMs: Date.now() + 25000,
+      passesSinceLastPlay: passBonusAwarded ? 0 : nextPassesSincePlay,
+      lastActionText: passBonusAwarded
+        ? `¡PASE CORRIDO (+${paseBonusPts} pts)! ${passBonusAwarded.displayName} hizo pasar a todos`
+        : `${player.displayName} pasó turno`,
+      turnDeadlineMs: Date.now() + getTurnDurationMs(state.ruleVariant),
     },
   };
 }
@@ -654,6 +783,66 @@ export function advanceToNextRound(
   };
   const forcedStarter = state.lastRoundSummary?.winnerSeat ?? undefined;
   return startNewRound(nextRoundState, forcedStarter ?? undefined, rng);
+}
+
+export function resolveDisconnectForfeit(
+  state: DominoMatchState,
+  disconnectedUid: string,
+): DominoMatchState {
+  if (state.phase === 'match_end') return state;
+
+  const disconnectedPlayer = state.players.find((p) => p.uid === disconnectedUid);
+  const disconnectedSeat = disconnectedPlayer?.seat ?? 0;
+
+  let winnerTeam: 0 | 1 | null = null;
+  let winnerSeat = 0;
+
+  if (state.teamMode) {
+    const losingTeam = disconnectedSeat % 2;
+    const winningTeam = (1 - losingTeam) as 0 | 1;
+    winnerTeam = winningTeam;
+    const candidate =
+      state.players.find((p) => p.seat % 2 === winningTeam && p.connected) ??
+      state.players.find((p) => p.seat % 2 === winningTeam);
+    winnerSeat = candidate?.seat ?? winningTeam;
+  } else {
+    const opponents = state.players.filter((p) => p.uid !== disconnectedUid);
+    opponents.sort((a, b) => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      return b.score - a.score;
+    });
+    winnerSeat = opponents[0]?.seat ?? (disconnectedSeat === 0 ? 1 : 0);
+  }
+
+  const winnerPlayer = state.players[winnerSeat];
+  const winnerLabel = state.teamMode
+    ? `Pareja ${(winnerTeam ?? 0) + 1}`
+    : winnerPlayer?.displayName || 'Oponente';
+  const lostName = disconnectedPlayer?.displayName || 'Jugador';
+
+  const remainingPipsBySeat: Record<number, number> = {};
+  for (const p of state.players) {
+    remainingPipsBySeat[p.seat] = handPipSum(p.hand);
+  }
+
+  return {
+    ...state,
+    phase: 'match_end',
+    winnerSeat,
+    winnerTeam,
+    forfeitLostByUid: disconnectedUid,
+    lastActionText: `${lostName} no reconectó en 30s. ¡Gana ${winnerLabel}!`,
+    lastRoundSummary: {
+      roundNumber: state.roundNumber,
+      winnerSeat,
+      winnerName: winnerLabel,
+      reason: 'forfeit',
+      pointsAwarded: 0,
+      capicua: false,
+      remainingPipsBySeat,
+      forfeitLostByName: lostName,
+    },
+  };
 }
 
 export function chooseBestBotMove(
